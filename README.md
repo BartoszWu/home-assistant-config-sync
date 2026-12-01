@@ -185,14 +185,19 @@ When GitHub and HA both diverge from an existing exported dashboard base,
 **Użyj wersji z GitHuba** shows a short HA-to-Git comparison for one dashboard.
 **Potwierdź zastąpienie dashboardu w HA** replaces its entire layout and discards
 local layout edits. This action is independent of bulk selection and cannot
-include managed files or resources. Divergent dashboard-level metadata and
-inconsistent or non-canonical LIVE provenance block replacement.
+include managed files or resources. Divergent dashboard-level metadata,
+missing or conflicting storage registration in the exported dashboard manifest,
+and inconsistent or non-canonical LIVE provenance block replacement.
 
 The signed preview binds the dashboard, source, full commit SHA, three content
-hashes (exported base, HA, GitHub), and LIVE provenance. Import rechecks these
-under the Apply lock before saving. A changed input, expired preview (30
-minutes), or Import restart requires a fresh review and confirmation. Successful
-replacement uses Apply read-back, provenance, rollback and Export handling.
+hashes (exported base, HA, GitHub), LIVE registration, and LIVE provenance.
+Import rechecks these under the Apply lock. Branch and commit previews must
+still agree with the latest export base on `main`. A changed input, expired
+preview (30 minutes), or Import restart requires a fresh review and confirmation.
+Before writing, Import temporarily blocks Export for that dashboard. It clears
+the temporary restriction after verified Apply or verified rollback. When
+rollback cannot be verified, the restriction remains and Import reports the
+failure. Successful replacement requests Export through the ordinary Apply flow.
 
 Example layouts use synthetic data: [desktop](docs/import-ui/desktop.png),
 [mobile dark mode](docs/import-ui/mobile-dark.png),

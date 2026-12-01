@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 
 from flask import Flask, Response, abort, render_template_string, request, stream_with_context
 from itsdangerous import BadData, URLSafeTimedSerializer
-from websocket import create_connection
+from websocket import WebSocketException, create_connection
 from project_ui import register as register_projects
 from review_ui import (
     TEMPLATE, STYLE, SCRIPT, configuration_groups, dashboard_replacement_summary, review_summary,
@@ -91,6 +91,7 @@ KEY = Path("/review/ssh/github_ed25519")
 KNOWN_HOSTS = Path("/review/ssh/known_hosts_443")
 WORKDIR = Path("/tmp/home-assistant-config")
 STATE_FILE = Path("state/dashboard-bases.json")
+DASHBOARD_MANIFEST = Path("inventory/dashboards.json")
 IMPORT_APPLIED_EVENT = "ha_config_sync_import_applied"
 REPO_LOCK = threading.RLock()
 COORDINATOR = Coordinator(Path("/data/projects"))
@@ -183,13 +184,31 @@ def base_hash(entry):
     return None
 
 
-def load_bases():
-    path = WORKDIR / STATE_FILE
-    if not path.exists():
-        return {}
-    value = load_json(path)
+def dashboard_bases(value):
     dashboards = value.get("dashboards", {}) if isinstance(value, dict) else {}
     return dashboards if isinstance(dashboards, dict) else {}
+
+
+def load_bases():
+    path = WORKDIR / STATE_FILE
+    return dashboard_bases(load_json(path)) if path.exists() else {}
+
+
+def read_dashboard_versions(relative, bases):
+    return (
+        load_json(WORKDIR / "dashboards" / relative),
+        ha_dashboard_config(relative),
+        base_hash(bases.get(relative)),
+    )
+
+
+def current_export_bases(revision):
+    if is_canonical_source(revision.source_ref, revision.source_kind):
+        return load_bases()
+    # Read the latest canonical base without replacing the reviewed checkout.
+    run(["git", "fetch", "--depth", "1", "--no-tags", "origin", "refs/heads/main"], cwd=WORKDIR)
+    value = run(["git", "show", f"FETCH_HEAD:{STATE_FILE.as_posix()}"], cwd=WORKDIR)
+    return dashboard_bases(json.loads(value))
 
 
 def dashboard_url_path(relative):
@@ -345,6 +364,8 @@ def persist_provenance(store, *, required_dashboard=None, required_hash=None):
             raise OSError(
                 f"Shared provenance missing {required_dashboard} after persist."
             )
+        if entry != saved.dashboards.get(required_dashboard):
+            raise OSError(f"Shared provenance record mismatch for {required_dashboard}.")
         if required_hash and entry.content_hash != required_hash:
             raise OSError(
                 f"Shared provenance hash mismatch for {required_dashboard}."
@@ -356,17 +377,20 @@ def live_provenance_store():
     return load_import_store(
         local_path=IMPORT_STATE_PATH,
         shared_path=SHARED_STATE_PATH,
+        repair_shared=False,
     )
 
 
 def replacement_provenance():
     """Require consistent provenance without repairing it during confirmation."""
+    if SHARED_STATE_PATH.is_symlink() or IMPORT_STATE_PATH.is_symlink():
+        return None
     try:
         try:
             shared = load_json_store(SHARED_STATE_PATH, required_parent=SHARED_STATE_PATH.parent)
         except FileNotFoundError:
             marker = shared_marker_path(SHARED_STATE_PATH)
-            if marker.exists() or marker.is_symlink() or IMPORT_STATE_PATH.exists() or IMPORT_STATE_PATH.is_symlink():
+            if marker.exists() or marker.is_symlink() or IMPORT_STATE_PATH.exists():
                 return None
             return ProvenanceStore()
         try:
@@ -380,7 +404,8 @@ def replacement_provenance():
     return shared
 
 
-def replacement_snapshot(relative, revision, github, current, base, store):
+def replacement_snapshot(relative, revision, versions, store):
+    github, current, base = versions
     if (
         store is None or revision.stale or not FULL_SHA_RE.fullmatch(revision.commit_sha)
         or not DASHBOARD_NAME_RE.fullmatch(relative)
@@ -413,6 +438,108 @@ def replacement_snapshot(relative, revision, github, current, base, store):
     }
 
 
+def replacement_context(revision):
+    """Read the current export base and both sides of dashboard registration."""
+    try:
+        bases = current_export_bases(revision)
+        manifest = load_json(WORKDIR / DASHBOARD_MANIFEST)
+        registered = ha_ws_call("lovelace/dashboards/list")
+        if isinstance(manifest, dict) and isinstance(manifest.get("dashboards"), list) and isinstance(registered, list):
+            return bases, manifest["dashboards"], registered
+    except (OSError, ValueError, RuntimeError, WebSocketException, subprocess.SubprocessError):
+        pass
+    return {}, [], []
+
+
+def replacement_registration(relative, manifest, registered):
+    url_path = dashboard_url_path(relative)
+    expected = [
+        item for item in manifest
+        if isinstance(item, dict) and item.get("file") == relative
+    ]
+    live = [
+        item for item in registered
+        if isinstance(item, dict) and item.get("url_path") == url_path
+    ]
+    if url_path is None or len(expected) != 1 or len(live) != 1:
+        return None
+    expected, live = expected[0], live[0]
+    if (
+        expected.get("url_path") != url_path or expected.get("status") != "success"
+        or expected.get("mode") != "storage" or not live.get("id")
+        or live.get("mode", "storage") != "storage"
+    ):
+        return None
+    metadata = {
+        "title": live.get("title") or url_path,
+        "icon": live.get("icon"),
+        "show_in_sidebar": live.get("show_in_sidebar") is True,
+        "require_admin": live.get("require_admin") is True,
+    }
+    if any(key not in expected or expected[key] != value for key, value in metadata.items()):
+        return None
+    return digest({"id": live["id"], **metadata})
+
+
+def bind_replacement_context(snapshot, context):
+    bases, manifest, registered = context
+    relative = snapshot["relative"]
+    if snapshot["base"] != base_hash(bases.get(relative)):
+        return None
+    registration = replacement_registration(relative, manifest, registered)
+    if registration is None:
+        return None
+    return {**snapshot, "registration": registration}
+
+
+def prepare_replacement(revision, preview):
+    relative = preview["relative"]
+    try:
+        versions = read_dashboard_versions(relative, load_bases())
+        store = replacement_provenance()
+        snapshot = replacement_snapshot(relative, revision, versions, store)
+        if snapshot and bind_replacement_context(snapshot, replacement_context(revision)) == preview:
+            github, current, _base = versions
+            return {"current": current, "github": github, "status": "CONFLICT"}, store
+    except (OSError, ValueError, RuntimeError, WebSocketException):
+        pass
+    return None, None
+
+
+def restrict_replacement_export(relative, revision, desired_hash, store):
+    # A canonical record must never outlive an uncertain replacement write.
+    restricted = record_artifacts(
+        store,
+        source_ref=revision.commit_sha,
+        source_kind="commit",
+        commit_sha=revision.commit_sha,
+        dashboards={relative: desired_hash},
+    )
+    persist_provenance(restricted, required_dashboard=relative, required_hash=desired_hash)
+    return restricted
+
+
+def rollback_dashboard_apply(relative, before, created_id, replacement_guard=None):
+    """Retain the Export restriction until rollback has been verified."""
+    try:
+        restored = restore_dashboard(relative, created_id=created_id, before=before)
+        if restored and replacement_guard is not None:
+            previous_store, _restricted_store = replacement_guard
+            persist_provenance(previous_store)
+        if restored:
+            return True, " Przywrócono poprzedni układ." if replacement_guard else ""
+    except Exception:
+        pass
+    if replacement_guard is None:
+        return False, ""
+    _previous_store, restricted_store = replacement_guard
+    try:
+        persist_provenance(restricted_store)
+    except (OSError, InvalidProvenance):
+        return False, " Rollback niepotwierdzony. Nie można zweryfikować blokady Exportu."
+    return False, " Nie potwierdzono rollbacku. Export tego dashboardu jest zablokowany."
+
+
 def collect_changes(commit_sha="", revision=None, only_relative=None, *, offer_replacement=False):
     if revision is not None:
         commit_sha = revision.commit_sha
@@ -424,6 +551,7 @@ def collect_changes(commit_sha="", revision=None, only_relative=None, *, offer_r
     root = WORKDIR / "dashboards"
     bases = load_bases()
     replacement_store = replacement_provenance() if offer_replacement else None
+    context = None
     store = live_provenance_store()
     pending_adopt = []
     changes = []
@@ -438,9 +566,8 @@ def collect_changes(commit_sha="", revision=None, only_relative=None, *, offer_r
             continue
         if is_ephemeral_dashboard(relative):
             continue
-        github = load_json(github_path)
-        current = ha_dashboard_config(relative)
-        base = base_hash(bases.get(relative))
+        versions = read_dashboard_versions(relative, bases)
+        github, current, base = versions
         live_entry = store.dashboards.get(relative)
         invalid_source = (
             "Git" if not valid_dashboard_structure(github)
@@ -475,7 +602,11 @@ def collect_changes(commit_sha="", revision=None, only_relative=None, *, offer_r
         warnings = format_scan_warnings(github, "\n".join(pretty_lines(github)))
         replacement = None
         if status == "CONFLICT" and offer_replacement and revision is not None:
-            snapshot = replacement_snapshot(relative, revision, github, current, base, replacement_store)
+            snapshot = replacement_snapshot(relative, revision, versions, replacement_store)
+            if snapshot:
+                if context is None:
+                    context = replacement_context(revision)
+                snapshot = bind_replacement_context(snapshot, context)
             if snapshot:
                 replacement = {
                     "token": REPLACEMENT_PREVIEWS.dumps(snapshot),
@@ -501,7 +632,7 @@ def collect_changes(commit_sha="", revision=None, only_relative=None, *, offer_r
             "live_short_sha": None if live_entry is None else live_entry.short_sha(),
             **dashboard_review_fields(relative, current, github),
         })
-    if pending_adopt and revision is not None:
+    if pending_adopt and revision is not None and replacement_provenance() is not None:
         try:
             for relative, content_hash in pending_adopt:
                 store = adopt_canonical(
@@ -984,18 +1115,10 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False, r
                     }
                     store = live_provenance_store()
                 else:
-                    relative = selected[0]
-                    github_path = WORKDIR / "dashboards" / relative
-                    try:
-                        github = load_json(github_path)
-                        base = base_hash(load_bases().get(relative))
-                        current = ha_dashboard_config(relative)
-                    except (OSError, ValueError, RuntimeError):
+                    change, store = prepare_replacement(revision, replacement)
+                    if change is None:
                         return [{"ok": False, "message": REPLACEMENT_STALE}]
-                    store = replacement_provenance()
-                    if replacement_snapshot(relative, revision, github, current, base, store) != replacement:
-                        return [{"ok": False, "message": REPLACEMENT_STALE}]
-                    fresh = {relative: {"current": current, "github": github, "status": "CONFLICT"}}
+                    fresh = {selected[0]: change}
                 for relative in selected:
                     change = fresh.get(relative)
                     if change and (not matches_preview(change["current"], previews[relative])
@@ -1015,11 +1138,23 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False, r
                             "message": f"{relative}: blocked by fresh conflict-check ({status}).",
                         })
                         continue
-                    if not matches_preview(ha_dashboard_config(relative), previews[relative]):
-                        message = REPLACEMENT_STALE if replacement is not None else "HA changed before save. Review again."
-                        results.append({"ok": False, "message": f"{relative}: {message}"})
-                        continue
                     before = change["current"]
+                    replacement_guard = None
+                    if replacement is not None:
+                        restricted = restrict_replacement_export(relative, revision, desired_previews[relative], store)
+                        replacement_guard = (store, restricted)
+                    try:
+                        unchanged = matches_preview(ha_dashboard_config(relative), previews[relative])
+                    except Exception:
+                        if replacement_guard is not None:
+                            persist_provenance(store)
+                        raise
+                    if not unchanged:
+                        if replacement_guard is not None:
+                            persist_provenance(store)
+                            return [{"ok": False, "message": REPLACEMENT_STALE}]
+                        results.append({"ok": False, "message": f"{relative}: HA changed before save. Review again."})
+                        continue
                     created_id = None
                     try:
                         if change["status"] == CREATE_STATUS:
@@ -1027,28 +1162,19 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False, r
                         save_dashboard(relative, change["github"])
                         verified = ha_dashboard_config(relative)
                     except Exception as apply_error:
-                        if created_id or replacement is not None:
-                            try:
-                                restore_dashboard(
-                                    relative, created_id=created_id, before=before
-                                )
-                            except Exception:
-                                pass
+                        recovery = ""
+                        if created_id or replacement_guard:
+                            _, recovery = rollback_dashboard_apply(relative, before, created_id, replacement_guard)
                         results.append({
                             "ok": False,
-                            "message": f"{relative}: Apply failed: {apply_error}",
+                            "message": f"{relative}: Apply failed: {apply_error}{recovery}",
                         })
                         continue
                     if verified is None or digest(verified) != digest(change["github"]):
-                        try:
-                            restore_dashboard(
-                                relative, created_id=created_id, before=before
-                            )
-                        except Exception:
-                            pass
+                        _, recovery = rollback_dashboard_apply(relative, before, created_id, replacement_guard)
                         results.append({
                             "ok": False,
-                            "message": f"{relative}: save returned, but read-back verification failed.",
+                            "message": f"{relative}: save returned, but read-back verification failed.{recovery}",
                         })
                         continue
                     try:
@@ -1065,13 +1191,12 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False, r
                             required_hash=desired_previews[relative],
                         )
                     except (OSError, InvalidProvenance) as persist_error:
-                        rolled_back = False
-                        try:
-                            rolled_back = restore_dashboard(
-                                relative, created_id=created_id, before=before
-                            )
-                        except Exception:
-                            rolled_back = False
+                        rolled_back, recovery = rollback_dashboard_apply(
+                            relative, before, created_id, replacement_guard
+                        )
+                        if replacement_guard:
+                            results.append({"ok": False, "message": f"{relative}: provenance persist failed.{recovery}"})
+                            continue
                         if not rolled_back:
                             try:
                                 arm_fail_closed_guard(shared_path=SHARED_STATE_PATH)
