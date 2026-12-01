@@ -125,6 +125,130 @@ class ApplyPreviewRegressionTests(unittest.TestCase):
         return app.app.test_client().post('/apply', data=self.form,
             environ_overrides={'REMOTE_ADDR': '172.30.32.2'})
 
+    def replacement_token(self):
+        response = self.app_module.app.test_client().get(
+            '/?view=full', environ_overrides={'REMOTE_ADDR': '172.30.32.2'}
+        )
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        token = re.search(r'name="replacement" value="([^"]+)"', html)
+        return token.group(1) if token else None, html
+
+    def submit_replacement(self, token, *, remote='172.30.32.2', **extra):
+        return self.app_module.app.test_client().post(
+            '/replace-dashboard', data={'replacement': token, **extra},
+            environ_overrides={'REMOTE_ADDR': remote},
+        )
+
+    def test_confirmed_replacement_verifies_and_requests_export(self):
+        app = self.app_module
+        self.live = {'views': [{'title': 'Local', 'cards': [{'type': 'heading'}]}]}
+        token, html = self.replacement_token()
+        self.assertIsNotNone(token)
+        self.assertIn('Użyj wersji z GitHuba', html)
+        self.assertIn('Potwierdź zastąpienie dashboardu w HA', html)
+        self.assertIn('Zmienione zakładki: Reviewed, Local', html)
+        self.assertIn('1 w HA → 0 w GitHubie', html)
+        self.assertNotIn('name="selected" value="test.json"', html)
+
+        def save(relative, desired):
+            self.live = copy.deepcopy(desired)
+
+        with patch.object(app, 'save_dashboard', side_effect=save) as write, \
+             patch.object(app, 'request_export') as export:
+            response = self.submit_replacement(token)
+        self.assertIn('Applied and verified', response.get_data(as_text=True))
+        write.assert_called_once_with('test.json', self.desired)
+        export.assert_called_once_with(['test.json'])
+        entry = app.live_provenance_store().dashboards['test.json']
+        self.assertEqual(entry.commit_sha, REVIEW_SHA)
+        self.assertEqual(entry.content_hash, app.digest(self.desired))
+
+    def test_replacement_blocks_changes_since_review(self):
+        app = self.app_module
+        base_path = self.repo / 'state/dashboard-bases.json'
+        original_base = base_path.read_text()
+        for changed in ('HA', 'Git', 'base', 'SHA', 'final HA read', 'provenance'):
+            with self.subTest(changed=changed):
+                self.live = {'views': [{'title': 'Local'}]}
+                before = copy.deepcopy(self.live)
+                self.path.write_text(json.dumps(self.desired))
+                base_path.write_text(original_base)
+                app.refresh_repo.return_value = fake_revision()
+                token, _ = self.replacement_token()
+                self.assertIsNotNone(token)
+                new_config = {'views': [{'title': 'New version'}]}
+                if changed == 'HA':
+                    self.live = new_config
+                elif changed == 'Git':
+                    self.path.write_text(json.dumps(new_config))
+                elif changed == 'base':
+                    base_path.write_text(json.dumps({'dashboards': {'test.json': app.digest(new_config)}}))
+                elif changed == 'SHA':
+                    app.refresh_repo.return_value = fake_revision(commit_sha='d' * 40)
+                elif changed == 'provenance':
+                    app.persist_provenance(app.record_artifacts(
+                        app.ProvenanceStore(), source_ref='main', source_kind='branch',
+                        commit_sha=REVIEW_SHA, dashboards={'test.json': app.digest(new_config)},
+                    ))
+                reads = iter([before, new_config]) if changed == 'final HA read' else iter(())
+                with patch.object(app, 'ha_dashboard_config', side_effect=lambda _: next(reads, self.live)), \
+                     patch.object(app, 'save_dashboard') as write, \
+                     patch.object(app, 'request_export') as export:
+                    response = self.submit_replacement(token)
+                self.assertTrue(any(message in response.get_data(as_text=True) for message in (
+                    app.REPLACEMENT_STALE, 'SOURCE UPDATED', 'HA changed before save',
+                )))
+                write.assert_not_called()
+                export.assert_not_called()
+
+    def test_replacement_refuses_ineligible_and_mixed_requests(self):
+        app = self.app_module
+        self.live = {'views': [{'title': 'Local'}]}
+        token, _ = self.replacement_token()
+        self.assertIsNotNone(token)
+        with patch.object(app, 'save_dashboard') as write, patch.object(app, 'request_export') as export:
+            self.assertEqual(self.submit_replacement(token, remote='127.0.0.1').status_code, 403)
+            for field in ('selected', 'managed_selected', 'resource_selected'):
+                self.assertEqual(self.submit_replacement(token, **{field: 'another'}).status_code, 400)
+            self.assertEqual(self.submit_replacement(token + 'x').status_code, 409)
+            self.form['preview_hash'] = 'test.json:' + app.digest(self.live)
+            self.assertIn('blocked by fresh conflict-check', self.submit().get_data(as_text=True))
+
+            self.path.write_text(json.dumps({**self.desired, 'title': 'Different metadata'}))
+            self.assertIsNone(self.replacement_token()[0])
+            self.path.write_text(json.dumps(self.desired))
+
+            app.SHARED_STATE_PATH.parent.mkdir()
+            app.SHARED_STATE_PATH.write_text('broken provenance')
+            self.assertIsNone(self.replacement_token()[0])
+            app.SHARED_STATE_PATH.unlink()
+
+            (self.repo / 'state/dashboard-bases.json').unlink()
+            self.assertIsNone(self.replacement_token()[0])
+            self.assertIn(app.REPLACEMENT_STALE, self.submit_replacement(token).get_data(as_text=True))
+        write.assert_not_called()
+        export.assert_not_called()
+
+    def test_replacement_rolls_back_on_failed_readback(self):
+        app = self.app_module
+        self.live = {'views': [{'title': 'Local'}]}
+        before = copy.deepcopy(self.live)
+        token, _ = self.replacement_token()
+
+        def save(relative, desired):
+            self.live = before if desired == before else {'views': []}
+
+        with patch.object(app, 'save_dashboard', side_effect=save) as write, \
+             patch.object(app, 'request_export') as export:
+            response = self.submit_replacement(token)
+        self.assertIn('read-back verification failed', response.get_data(as_text=True))
+        self.assertEqual([call.args for call in write.call_args_list], [
+            ('test.json', self.desired), ('test.json', before),
+        ])
+        self.assertEqual(self.live, before)
+        export.assert_not_called()
+
     def test_review_bulk_selection_excludes_security_warnings(self):
         app = self.app_module
         warning_path = self.repo / 'dashboards/warned-dashboard.json'

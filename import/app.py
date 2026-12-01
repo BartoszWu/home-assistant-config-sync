@@ -1,15 +1,19 @@
 import base64
 import json
 import os
+import secrets
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
 
 from flask import Flask, Response, abort, render_template_string, request, stream_with_context
+from itsdangerous import BadData, URLSafeTimedSerializer
 from websocket import create_connection
 from project_ui import register as register_projects
-from review_ui import TEMPLATE, STYLE, SCRIPT, configuration_groups, review_summary
+from review_ui import (
+    TEMPLATE, STYLE, SCRIPT, configuration_groups, dashboard_replacement_summary, review_summary,
+)
 from project_deployment import Coordinator, DeploymentBusy, release_set
 from project_profiles import PROJECTS
 from dashboard_sync import DashboardSync
@@ -19,6 +23,7 @@ from werkzeug.datastructures import MultiDict
 from dashboard_logic import (
     APPLYABLE_STATUSES,
     CREATE_STATUS,
+    HASH_RE,
     MISSING_BASE_STATUS,
     classify_missing_ha,
     classify_with_provenance,
@@ -38,12 +43,15 @@ from git_source import (
     DEFAULT_SOURCE_REF,
     InvalidSourceRef,
     SourceRevision,
+    FULL_SHA_RE,
     checkout_source,
     parse_requested_source,
 )
 from deployment_provenance import (
+    DASHBOARD_NAME_RE,
     IMPORT_STATE_PATH,
     InvalidProvenance,
+    ProvenanceStore,
     SHARED_STATE_PATH,
     adopt_canonical,
     arm_fail_closed_guard,
@@ -53,6 +61,7 @@ from deployment_provenance import (
     provenance_label,
     record_artifacts,
     save_store,
+    shared_marker_path,
 )
 from managed_files import (
     apply_declared_resources,
@@ -71,6 +80,10 @@ from review_warnings import format_scan_warnings
 
 
 app = Flask(__name__)
+# Import runs one worker. Restart invalidates open replacement previews.
+REPLACEMENT_PREVIEWS = URLSafeTimedSerializer(secrets.token_bytes(32))
+REPLACEMENT_PREVIEW_MAX_AGE = 30 * 60
+REPLACEMENT_STALE = "Dashboard lub jego metadane zmieniły się. Sprawdź ponownie i potwierdź świeży podgląd."
 
 REPO = "ssh://git@ssh.github.com:443/BartoszWu/home-assistant-config.git"
 DEFAULT_BRANCH = DEFAULT_SOURCE_REF
@@ -346,7 +359,61 @@ def live_provenance_store():
     )
 
 
-def collect_changes(commit_sha="", revision=None, only_relative=None):
+def replacement_provenance():
+    """Require consistent provenance without repairing it during confirmation."""
+    try:
+        try:
+            shared = load_json_store(SHARED_STATE_PATH, required_parent=SHARED_STATE_PATH.parent)
+        except FileNotFoundError:
+            marker = shared_marker_path(SHARED_STATE_PATH)
+            if marker.exists() or marker.is_symlink() or IMPORT_STATE_PATH.exists() or IMPORT_STATE_PATH.is_symlink():
+                return None
+            return ProvenanceStore()
+        try:
+            local = load_json_store(IMPORT_STATE_PATH)
+        except FileNotFoundError:
+            return shared
+    except (OSError, InvalidProvenance):
+        return None
+    if local.dashboards != shared.dashboards:
+        return None
+    return shared
+
+
+def replacement_snapshot(relative, revision, github, current, base, store):
+    if (
+        store is None or revision.stale or not FULL_SHA_RE.fullmatch(revision.commit_sha)
+        or not DASHBOARD_NAME_RE.fullmatch(relative)
+        or not isinstance(base, str) or not HASH_RE.fullmatch(base)
+        or not valid_dashboard_structure(github) or not valid_dashboard_structure(current)
+        or "views" not in github or "views" not in current
+        or digest({key: value for key, value in github.items() if key != "views"})
+        != digest({key: value for key, value in current.items() if key != "views"})
+    ):
+        return None
+    entry = store.dashboards.get(relative)
+    if entry is not None and not entry.canonical:
+        return None
+    ha_hash, git_hash = digest(current), digest(github)
+    if len({base, ha_hash, git_hash}) != 3:
+        return None
+    status, *_ = classify_with_provenance(github, current, base, provenance=entry)
+    if status != "CONFLICT":
+        return None
+    return {
+        "relative": relative,
+        "source_ref": revision.source_ref,
+        "source_kind": revision.source_kind,
+        "sha": revision.commit_sha,
+        "base": base,
+        "ha": ha_hash,
+        "git": git_hash,
+        "provenance": entry.as_dict() if entry else None,
+        "guard": store.guard_state,
+    }
+
+
+def collect_changes(commit_sha="", revision=None, only_relative=None, *, offer_replacement=False):
     if revision is not None:
         commit_sha = revision.commit_sha
         reviewing_canonical = is_canonical_source(
@@ -356,6 +423,7 @@ def collect_changes(commit_sha="", revision=None, only_relative=None):
         reviewing_canonical = False
     root = WORKDIR / "dashboards"
     bases = load_bases()
+    replacement_store = replacement_provenance() if offer_replacement else None
     store = live_provenance_store()
     pending_adopt = []
     changes = []
@@ -405,7 +473,16 @@ def collect_changes(commit_sha="", revision=None, only_relative=None):
         if should_adopt and revision is not None:
             pending_adopt.append((relative, digest(current)))
         warnings = format_scan_warnings(github, "\n".join(pretty_lines(github)))
+        replacement = None
+        if status == "CONFLICT" and offer_replacement and revision is not None:
+            snapshot = replacement_snapshot(relative, revision, github, current, base, replacement_store)
+            if snapshot:
+                replacement = {
+                    "token": REPLACEMENT_PREVIEWS.dumps(snapshot),
+                    **dashboard_replacement_summary(current, github),
+                }
         changes.append({
+            "replacement": replacement,
             "name": github_path.stem,
             "relative": relative,
             "github": github,
@@ -515,7 +592,7 @@ def collect_review_context(revision):
     error = resource_error = None
     changes, managed_changes, resource_changes = [], [], []
     try:
-        changes = collect_changes(revision=revision)
+        changes = collect_changes(revision=revision, offer_replacement=True)
         entries = managed_entries_for_revision()
         if entries and not MANAGED_POLICY_ERROR:
             managed_changes, _bases = collect_managed_changes(
@@ -583,11 +660,12 @@ def render_review_context(context, projects, *, results=None, fragment=None, loa
     )
 
 
-def render_review(results=None, *, source=None, pin_sha=None):
+def render_review(results=None, *, source=None, pin_sha=None, requested_ref=None):
     """Synchronous fallback and the result of explicit mutations."""
     with REPO_LOCK:
         try:
-            requested_ref, _kind = requested_source_from_request()
+            if requested_ref is None:
+                requested_ref, _kind = requested_source_from_request()
             revision = coerce_revision(source or refresh_repo(requested_ref, pin_sha=pin_sha), requested_ref)
             targets = project_targets_for_revision()
             context = collect_review_context(revision)
@@ -689,21 +767,53 @@ def apply_selected():
     return render_review(results)
 
 
-def apply_plan(form, *, request_export_after=True, owner=None):
+@app.post("/replace-dashboard")
+def replace_dashboard():
+    # The confirmation form submits only one server-signed dashboard preview.
+    if set(request.form) != {"replacement"} or len(request.form.getlist("replacement")) != 1:
+        abort(400)
+    try:
+        preview = REPLACEMENT_PREVIEWS.loads(
+            request.form["replacement"], max_age=REPLACEMENT_PREVIEW_MAX_AGE
+        )
+    except BadData:
+        return render_review([{"ok": False, "message": REPLACEMENT_STALE}]), 409
+
+    relative = preview["relative"]
+    source_field = "source_sha" if preview["source_kind"] == "commit" else "source"
+    form = MultiDict({
+        "selected": relative,
+        "preview_hash": f"{relative}:{preview['ha']}",
+        "desired_hash": f"{relative}:{preview['git']}",
+        "reviewed_sha": preview["sha"],
+        source_field: preview["source_ref"],
+    })
+    try:
+        results = apply_plan(form, replacement=preview)
+    except DeploymentBusy:
+        return render_review([{"ok": False, "message": "HA jest zarezerwowany przez aktualizację projektu."}]), 409
+    return render_review(results, requested_ref=preview["source_ref"])
+
+
+def apply_plan(form, *, request_export_after=True, owner=None, replacement=None):
     """Shared non-HTTP Apply interface; routes and project workers use the same guards."""
     with COORDINATOR.operation(*(owner or (None, None))):
         if owner is not None and COORDINATOR.owner() != {"project": owner[0], "id": owner[1]}:
             raise DeploymentBusy("Canonical project pin requires its approved owner")
         return _apply_plan(
             form, request_export_after=request_export_after,
-            allow_main_ancestor=owner is not None,
+            allow_main_ancestor=owner is not None, replacement=replacement,
         )
 
 
-def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False):
+def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False, replacement=None):
     selected = form.getlist("selected")
     managed_selected = form.getlist("managed_selected")
     resource_selected = form.getlist("resource_selected")
+    if replacement is not None and (
+        selected != [replacement["relative"]] or managed_selected or resource_selected or allow_main_ancestor
+    ):
+        raise ValueError("Invalid replacement plan")
     if not selected and not managed_selected and not resource_selected:
         return [{"ok": False, "message": "No READY item selected."}]
     if (
@@ -796,7 +906,7 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False):
                 )
                 results.append({"ok": False, "message": stale_source_message(revision)})
                 return results
-            entries = managed_entries_for_revision()
+            entries = managed_entries_for_revision() if replacement is None else []
             allowed_managed = {entry.path for entry in entries}
             if any(value not in allowed_managed for value in managed_selected):
                 raise ValueError("Invalid Apply plan")
@@ -809,7 +919,7 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False):
             }
             if any(value not in allowed_resources for value in resource_selected):
                 raise ValueError("Invalid Apply plan")
-            store = live_provenance_store()
+            store = live_provenance_store() if replacement is None else None
             created_resource_ids = []
             resource_failed = False
             if managed_selected:
@@ -867,11 +977,25 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False):
                 if resource_failed:
                     created_resource_ids = []
             if selected and not resource_failed:
-                fresh = {
-                    change["relative"]: change
-                    for change in collect_changes(revision=revision)
-                }
-                store = live_provenance_store()
+                if replacement is None:
+                    fresh = {
+                        change["relative"]: change
+                        for change in collect_changes(revision=revision)
+                    }
+                    store = live_provenance_store()
+                else:
+                    relative = selected[0]
+                    github_path = WORKDIR / "dashboards" / relative
+                    try:
+                        github = load_json(github_path)
+                        base = base_hash(load_bases().get(relative))
+                        current = ha_dashboard_config(relative)
+                    except (OSError, ValueError, RuntimeError):
+                        return [{"ok": False, "message": REPLACEMENT_STALE}]
+                    store = replacement_provenance()
+                    if replacement_snapshot(relative, revision, github, current, base, store) != replacement:
+                        return [{"ok": False, "message": REPLACEMENT_STALE}]
+                    fresh = {relative: {"current": current, "github": github, "status": "CONFLICT"}}
                 for relative in selected:
                     change = fresh.get(relative)
                     if change and (not matches_preview(change["current"], previews[relative])
@@ -884,7 +1008,7 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False):
                             ),
                         })
                         continue
-                    if not change or change["status"] not in APPLYABLE_STATUSES:
+                    if replacement is None and (not change or change["status"] not in APPLYABLE_STATUSES):
                         status = change["status"] if change else "missing"
                         results.append({
                             "ok": False,
@@ -892,7 +1016,8 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False):
                         })
                         continue
                     if not matches_preview(ha_dashboard_config(relative), previews[relative]):
-                        results.append({"ok": False, "message": f"{relative}: HA changed before save. Review again."})
+                        message = REPLACEMENT_STALE if replacement is not None else "HA changed before save. Review again."
+                        results.append({"ok": False, "message": f"{relative}: {message}"})
                         continue
                     before = change["current"]
                     created_id = None
@@ -902,7 +1027,7 @@ def _apply_plan(form, *, request_export_after=True, allow_main_ancestor=False):
                         save_dashboard(relative, change["github"])
                         verified = ha_dashboard_config(relative)
                     except Exception as apply_error:
-                        if created_id:
+                        if created_id or replacement is not None:
                             try:
                                 restore_dashboard(
                                     relative, created_id=created_id, before=before

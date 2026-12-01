@@ -28,6 +28,17 @@
 </div>{% endif %}
 {% if not change.selectable and change.reason and change.status_label != 'Bez zmian' %}
 <p class="warning">{{ change.reason }}</p>{% endif %}
+{% if change.replacement and not error and not managed_policy_error and not resource_error and not git_source.stale %}
+<details class="item-details">
+<summary>Użyj wersji z GitHuba</summary>
+<p>Wersja Git {{ git_source.short_sha }} zastąpi cały układ dashboardu {{ change.relative }} w Home Assistant. Zmiany lokalne w tym układzie zostaną utracone.</p>
+{% if change.replacement.tabs %}
+<p>Zmienione zakładki: {{ change.replacement.tabs|join(", ") }}{% if change.replacement.more_tabs %} i {{ change.replacement.more_tabs }} więcej{% endif %}.</p>
+{% else %}<p>Zmieniła się zawartość lub kolejność zakładek.</p>{% endif %}
+<p>Liczba kart w zakładkach i sekcjach: {{ change.replacement.current_cards }} w HA → {{ change.replacement.desired_cards }} w GitHubie.</p>
+<button class="secondary" type="submit" form="replace-dashboard-form" name="replacement" value="{{ change.replacement.token }}">Potwierdź zastąpienie dashboardu w HA</button>
+</details>
+{% endif %}
 <details class="item-details">
 <summary>Szczegóły</summary>
 <dl class="technical-grid">
@@ -174,6 +185,7 @@
 <button id="apply-button" type="submit" {% if not has_ready %}disabled{% endif %}>Wgraj zaznaczone</button>
 </div>
 </form>
+<form id="replace-dashboard-form" method="post" action="replace-dashboard"></form>
 </section>
 
 {% if has_missing_base or has_managed_missing_base %}

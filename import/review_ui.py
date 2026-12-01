@@ -51,6 +51,30 @@ def affected_dashboard_views(item):
     return names
 
 
+def dashboard_replacement_summary(current, desired):
+    """Summarize tabs and visible card counts without rendering card content."""
+    def card_count(config):
+        def count(container, key):
+            values = container.get(key)
+            return len(values) if isinstance(values, list) else 0
+
+        total = 0
+        for view in config["views"]:
+            total += count(view, "cards")
+            sections = view.get("sections")
+            if isinstance(sections, list):
+                total += sum(count(section, "cards") for section in sections if isinstance(section, dict))
+        return total
+
+    tabs = affected_dashboard_views({"current": current, "github": desired})
+    return {
+        "tabs": tabs[:5],
+        "more_tabs": max(0, len(tabs) - 5),
+        "current_cards": card_count(current),
+        "desired_cards": card_count(desired),
+    }
+
+
 def configuration_groups(dashboards, managed, resources):
     groups = {}
     for kind, items in (("dashboard", dashboards), ("managed", managed), ("resource", resources)):
