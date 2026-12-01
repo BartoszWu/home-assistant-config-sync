@@ -392,6 +392,7 @@ def load_import_store(
     *,
     local_path: Path | None = None,
     shared_path: Path | None = None,
+    repair_shared: bool = True,
 ) -> ProvenanceStore:
     local = local_path if local_path is not None else IMPORT_STATE_PATH
     shared = shared_path if shared_path is not None else SHARED_STATE_PATH
@@ -408,7 +409,7 @@ def load_import_store(
             store = None
     if store is None:
         return empty_store()
-    if not shared.exists():
+    if repair_shared and not shared.exists():
         try:
             save_store(store, local_path=None, shared_path=shared)
         except OSError:

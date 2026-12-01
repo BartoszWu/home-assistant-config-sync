@@ -106,6 +106,13 @@ class ApplyPreviewRegressionTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.desired))
         (self.repo / 'state/dashboard-bases.json').write_text(json.dumps({
             'dashboards': {'test.json': {'sha256': app.digest(self.live)}}}))
+        (self.repo / 'inventory').mkdir()
+        metadata = {'url_path': 'test', 'title': 'Synthetic', 'icon': None,
+                    'show_in_sidebar': True, 'require_admin': False}
+        self.registration = {'id': 'synthetic-id', 'mode': 'storage', **metadata}
+        (self.repo / app.DASHBOARD_MANIFEST).write_text(json.dumps({'dashboards': [
+            {'file': 'test.json', 'mode': 'storage', 'status': 'success', **metadata},
+        ]}))
         self.form = {'selected': 'test.json',
                      'preview_hash': 'test.json:' + app.digest(self.live),
                      'desired_hash': 'test.json:' + app.digest(self.desired),
@@ -125,20 +132,25 @@ class ApplyPreviewRegressionTests(unittest.TestCase):
         return app.app.test_client().post('/apply', data=self.form,
             environ_overrides={'REMOTE_ADDR': '172.30.32.2'})
 
-    def replacement_token(self):
-        response = self.app_module.app.test_client().get(
-            '/?view=full', environ_overrides={'REMOTE_ADDR': '172.30.32.2'}
-        )
+    def replacement_token(self, **source):
+        app = self.app_module
+        with patch.object(app, 'ha_ws_call', return_value=[self.registration]):
+            response = app.app.test_client().get(
+                '/', query_string={'view': 'full', **source},
+                environ_overrides={'REMOTE_ADDR': '172.30.32.2'},
+            )
         self.assertEqual(response.status_code, 200)
         html = response.get_data(as_text=True)
         token = re.search(r'name="replacement" value="([^"]+)"', html)
         return token.group(1) if token else None, html
 
     def submit_replacement(self, token, *, remote='172.30.32.2', **extra):
-        return self.app_module.app.test_client().post(
-            '/replace-dashboard', data={'replacement': token, **extra},
-            environ_overrides={'REMOTE_ADDR': remote},
-        )
+        app = self.app_module
+        with patch.object(app, 'ha_ws_call', return_value=[self.registration]):
+            return app.app.test_client().post(
+                '/replace-dashboard', data={'replacement': token, **extra},
+                environ_overrides={'REMOTE_ADDR': remote},
+            )
 
     def test_confirmed_replacement_verifies_and_requests_export(self):
         app = self.app_module
@@ -201,6 +213,77 @@ class ApplyPreviewRegressionTests(unittest.TestCase):
                 )))
                 write.assert_not_called()
                 export.assert_not_called()
+
+    def test_pinned_replacement_checks_current_export_base(self):
+        app = self.app_module
+        self.live = {'views': [{'title': 'Local'}]}
+        app.refresh_repo.return_value = fake_revision(source_ref=REVIEW_SHA, source_kind='commit')
+        original_base = (self.repo / app.STATE_FILE).read_text()
+        current_base = json.dumps({'dashboards': {'test.json': app.digest(self.live)}})
+        with patch.object(app, 'run', side_effect=['', original_base, '', current_base, '', current_base]) as git, \
+             patch.object(app, 'save_dashboard') as write, patch.object(app, 'request_export') as export:
+            token, _ = self.replacement_token(source_sha=REVIEW_SHA)
+            self.assertIsNotNone(token)
+            self.assertIn(app.REPLACEMENT_STALE, self.submit_replacement(token).get_data(as_text=True))
+        self.assertIn('refs/heads/main', git.call_args_list[0].args[0])
+        write.assert_not_called()
+        export.assert_not_called()
+
+    def test_replacement_checks_registration_and_dashboard_identity(self):
+        app = self.app_module
+        self.live = {'views': [{'title': 'Local'}]}
+        for field, value in (('require_admin', True), ('id', 'new-id')):
+            with self.subTest(field=field):
+                token, _ = self.replacement_token()
+                self.assertIsNotNone(token)
+                with patch.dict(self.registration, {field: value}), \
+                     patch.object(app, 'save_dashboard') as write, patch.object(app, 'request_export') as export:
+                    response = self.submit_replacement(token)
+                    self.assertIn(app.REPLACEMENT_STALE, response.get_data(as_text=True))
+                    if field == 'require_admin':
+                        self.assertIsNone(self.replacement_token()[0])
+                write.assert_not_called()
+                export.assert_not_called()
+
+    def test_review_never_repairs_missing_provenance_from_local_copy(self):
+        app = self.app_module
+        self.live = {'views': [{'title': 'Local'}]}
+        app.SHARED_STATE_PATH.parent.mkdir()
+        app.SHARED_STATE_PATH.symlink_to(app.SHARED_STATE_PATH.parent / 'missing.json')
+        self.assertIsNone(self.replacement_token()[0])
+        app.SHARED_STATE_PATH.unlink()
+        app.persist_provenance(app.ProvenanceStore())
+        app.SHARED_STATE_PATH.unlink()
+        for _ in range(2):
+            self.assertIsNone(self.replacement_token()[0])
+            self.assertFalse(app.SHARED_STATE_PATH.exists())
+
+    def test_failed_write_and_rollback_keep_export_restricted(self):
+        from deployment_provenance import dashboard_sync_decision, load_json_store
+
+        app = self.app_module
+        self.live = {'views': [{'title': 'Local'}]}
+        app.refresh_repo.return_value = fake_revision(source_ref='feature/example')
+        with patch.object(app, 'current_export_bases', side_effect=lambda _: app.load_bases()):
+            token, _ = self.replacement_token(source='feature/example')
+            self.assertIsNotNone(token)
+
+            def save(relative, desired):
+                shared = load_json_store(app.SHARED_STATE_PATH)
+                self.assertFalse(dashboard_sync_decision(relative, shared)[0])
+                if desired == self.desired:
+                    self.live = copy.deepcopy(desired)
+                raise TimeoutError('synthetic timeout')
+
+            with patch.object(app, 'save_dashboard', side_effect=save) as write, \
+                 patch.object(app, 'request_export') as export:
+                response = self.submit_replacement(token)
+        self.assertIn('Nie potwierdzono rollbacku', response.get_data(as_text=True))
+        self.assertEqual(self.live, self.desired)
+        self.assertEqual(write.call_count, 2)
+        shared = load_json_store(app.SHARED_STATE_PATH)
+        self.assertFalse(dashboard_sync_decision('test.json', shared)[0])
+        export.assert_not_called()
 
     def test_replacement_refuses_ineligible_and_mixed_requests(self):
         app = self.app_module
