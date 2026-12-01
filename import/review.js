@@ -51,6 +51,13 @@ bindBusySubmit(document.getElementById("source-form"), "Sprawdzanie źródła…
 
 function bindReviewControls() {
   bindBusySubmit(document.getElementById("source-form"), "Sprawdzanie źródła…");
+  const replacement = document.getElementById("replace-dashboard-form");
+  if (replacement && !replacement.dataset.busyBound) {
+    replacement.dataset.busyBound = "true";
+    replacement.addEventListener("submit", (event) => {
+      if (!markPageBusy("Zastępowanie dashboardu…")) event.preventDefault();
+    });
+  }
   const form = document.getElementById("apply-form");
   if (form && !form.dataset.selectionBound) {
     form.dataset.selectionBound = "true";
@@ -164,9 +171,9 @@ if (streamURL) {
     const apply = document.getElementById("apply-button");
     if (apply) apply.disabled = true;
     document
-      .querySelectorAll('#apply-form input[type="checkbox"]')
-      .forEach((input) => {
-        input.disabled = true;
+      .querySelectorAll('#apply-form input[type="checkbox"], button[form="replace-dashboard-form"]')
+      .forEach((control) => {
+        control.disabled = true;
       });
   }
   stream.onmessage = (event) => {

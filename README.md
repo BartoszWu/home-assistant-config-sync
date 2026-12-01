@@ -181,6 +181,19 @@ individual selection are available without JavaScript; JavaScript adds bulk
 selection and progress feedback. The shared visual style supports light/dark
 mode, keyboard focus, reduced motion and narrow screens without remote fonts.
 
+When GitHub and HA both diverge from an existing exported dashboard base,
+**Użyj wersji z GitHuba** shows a short HA-to-Git comparison for one dashboard.
+**Potwierdź zastąpienie dashboardu w HA** replaces its entire layout and discards
+local layout edits. This action is independent of bulk selection and cannot
+include managed files or resources. Divergent dashboard-level metadata and
+inconsistent or non-canonical LIVE provenance block replacement.
+
+The signed preview binds the dashboard, source, full commit SHA, three content
+hashes (exported base, HA, GitHub), and LIVE provenance. Import rechecks these
+under the Apply lock before saving. A changed input, expired preview (30
+minutes), or Import restart requires a fresh review and confirmation. Successful
+replacement uses Apply read-back, provenance, rollback and Export handling.
+
 Example layouts use synthetic data: [desktop](docs/import-ui/desktop.png),
 [mobile dark mode](docs/import-ui/mobile-dark.png),
 [previous screen](docs/import-ui/before.png).
