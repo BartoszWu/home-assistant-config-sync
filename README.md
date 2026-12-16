@@ -334,7 +334,7 @@ revision-aware notifications, candidate review, and runtime-only no-commit behav
 ## Import projektów z backendem na serwerze
 
 Import udostępnia **Aktualizacje projektów → aplikacja → Sprawdź aktualizację →
-Importuj** dla JDG i Dziennika domu. Wspólny moduł przygotowuje niezmienny plan
+Importuj** dla JDG, Dziennika domu i Finansów. Wspólny moduł przygotowuje niezmienny plan
 i zapisuje kopie zmienianych elementów,
 aktualizuje backend i integrację, restartuje Core gdy potrzeba, stosuje zestaw
 dashboardów i sprawdza działanie. Przyciski na ekranie projektu pokazują od razu
@@ -351,7 +351,7 @@ Dodanie projektu wymaga przeglądu profilu i uprawnień App oraz adaptera wykona
 po stronie jego backendu. Git wybiera wersje wyłącznie już obsługiwanych profili;
 nie może dodawać poleceń, repozytoriów ani uprawnień instalacji. Generator
 `project_apparmor.py` wyprowadza dokładne katalogi instalatora z tego rejestru.
-Produkcyjny rejestr zawiera JDG i Dziennik domu; zwykłe managed files nadal
+Produkcyjny rejestr zawiera JDG, Dziennik domu i Finanse; zwykłe managed files nadal
 odrzucają wszystkie `custom_components`, pozostałe integracje i `.storage`
 pozostają zablokowane. Pierwsza instalacja backendu/wpisu integracji jest
 bootstrapem, a nie operacją tego modułu aktualizacji.
@@ -383,6 +383,17 @@ prywatnego tunelu/TLS. W lokalnym `/review` umieść `jdg-deploy-token` i `jdg.j
 Plik klucza jest zwykłym plikiem w tym samym katalogu; połączenie nie dopuszcza
 przekierowania z bearerem. Adres i klucz pozostają poza Git. Dla kolejnego
 obsługiwanego projektu lokalne pliki mają jego ID, np. `<id>.json`.
+
+### Finanse
+
+Profil `finance` wymaga wykonawcy i integracji od 0.2.0. Skonfiguruj
+`/review/finance.json` i osobny `/review/finance-deploy-token` według
+powyższego wzoru. Wykonawca ma własny port, niezależny od odczytu sald.
+Przed przełączeniem sprawdź stan dotychczasowej usługi oraz kopie baz.
+Wyłącz poprzedni timer wdrożeń przed pierwszym zatwierdzeniem.
+Plan obejmuje wyłącznie integrację `homelab_finance`, jej dashboard
+`dashboard-finanse` i moduł `finanse.mjs`. Sprawdzenie wersji przez
+`homelab_finance/version` nie wymaga pobierania danych bankowych.
 
 ### Stała tożsamość sieciowa aplikacji
 
