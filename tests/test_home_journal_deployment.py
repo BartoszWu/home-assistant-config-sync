@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "import"))
-from project_profiles import HOME_JOURNAL, PROJECTS
+from project_profiles import HOME_JOURNAL, PROJECTS, FINANCE
 from project_deployment import Coordinator, Deployments, Installer, unpack
 from test_jdg_deployment import FakeBackend, archive
 
@@ -19,13 +19,18 @@ except ImportError:
 
 class JournalDeployment(unittest.TestCase):
     def test_review_approval_recovery_and_project_lock(self):
+        for project in (HOME_JOURNAL, FINANCE):
+            with self.subTest(project=project.id):
+                self.exercise_project(project)
+
+    def exercise_project(self, project):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             events = []
             backend = FakeBackend()
             backend.target["version"] = "0.2.0"
             backend.integration = lambda release, version: archive(
-                version, project=HOME_JOURNAL
+                version, project=project
             )
             ha = lambda action, job: events.append(action)
             dashboard = type(
@@ -40,11 +45,11 @@ class JournalDeployment(unittest.TestCase):
             coordinator = Coordinator(root / "state")
             manager = Deployments(
                 root / "state",
-                Installer(root, HOME_JOURNAL),
+                Installer(root, project),
                 backend,
                 ha,
                 dashboard,
-                HOME_JOURNAL,
+                project,
                 coordinator,
                 sleep=lambda _: None,
             )
@@ -52,7 +57,7 @@ class JournalDeployment(unittest.TestCase):
             job = manager._review(
                 {
                     "schema_version": 2,
-                    "project": "home_journal",
+                    "project": project.id,
                     "backend_version": "0.2.0",
                     "integration_version": "0.2.0",
                 },
@@ -70,7 +75,7 @@ class JournalDeployment(unittest.TestCase):
                 backend,
                 ha,
                 dashboard,
-                HOME_JOURNAL,
+                project,
                 coordinator,
                 sleep=lambda _: None,
             )
@@ -82,7 +87,7 @@ class JournalDeployment(unittest.TestCase):
                     "current_version",
                     "check",
                     "check",
-                        "takeover",
+                    "takeover",
                     "restart",
                     "verify",
                     "dashboard",
@@ -91,9 +96,15 @@ class JournalDeployment(unittest.TestCase):
             )
             self.assertIsNone(coordinator.owner())
             self.assertEqual(
-                {p.name for p in manager.installer.target.iterdir()}, HOME_JOURNAL.files
+                {p.relative_to(manager.installer.target).as_posix() for p in manager.installer.target.rglob("*") if p.is_file()}, project.files
             )
             self.assertFalse((root / "custom_components/jdg_ksiegowy").exists())
+
+    def test_finance_package_is_scoped(self):
+        for extra in ("translations/README.md", "foreign.py", "../other.json"):
+            data, checksum = archive("0.2.0", extra, FINANCE)
+            with self.assertRaises(ValueError):
+                unpack(data, checksum, "0.2.0", FINANCE)
 
     def test_rejects_another_project_package(self):
         data, checksum = archive()
@@ -130,7 +141,8 @@ class JournalDeployment(unittest.TestCase):
                     "integration_version": "0.2.0",
                 }
             }
-            self.assertEqual(set(PROJECTS), {"jdg", "home_journal"})
+            self.assertIn("Finanse", app.test_client().get("/projects/finance/").text)
+            self.assertEqual(set(PROJECTS), {"jdg", "home_journal", "finance"})
             row = next(r for r in overview(targets) if r["id"] == "home_journal")
             self.assertEqual(row["state"], "unconfigured")
             self.assertIn(

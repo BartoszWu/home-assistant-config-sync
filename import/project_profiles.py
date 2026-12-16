@@ -44,7 +44,7 @@ class Project:
         if "manifest.json" not in self.files or any(
             PurePosixPath(f).is_absolute()
             or any(p in ("", ".", "..") for p in f.split("/"))
-            or not f.endswith((".py", ".json"))
+            or not (f.endswith((".py", ".json")) or (self.domain == "homelab_finance" and f == "README.md"))
             for f in self.files
         ):
             raise ValueError("Invalid integration file policy")
@@ -126,4 +126,19 @@ HOME_JOURNAL = Project(
     minimum_integration=(0, 2, 0),
     recovery=RecoveryPolicy(backend_data="executor"),
 )
-PROJECTS = {p.id: p for p in (JDG, HOME_JOURNAL)}
+FINANCE = Project(
+    id="finance",
+    title="Finanse",
+    domain="homelab_finance",
+    files=frozenset({
+        "__init__.py", "client.py", "config_flow.py", "manifest.json",
+        "strings.json", "translations/pl.json", "README.md",
+    }),
+    dashboards=("dashboard-finanse.json",),
+    bundles=("www/dashboard/finanse.mjs",),
+    resources=("/local/dashboard/finanse.mjs",),
+    minimum_backend=(0, 2, 0),
+    minimum_integration=(0, 2, 0),
+    recovery=RecoveryPolicy(backend_data="executor"),
+)
+PROJECTS = {p.id: p for p in (JDG, HOME_JOURNAL, FINANCE)}
