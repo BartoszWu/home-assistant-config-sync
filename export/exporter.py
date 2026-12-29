@@ -45,7 +45,8 @@ if not token:
 
 print("Connecting to Home Assistant WebSocket API...")
 
-with connect(WS_URL, open_timeout=15) as ws:
+# Registry replies can exceed the 1 MiB default. Keep a finite per-message cap.
+with connect(WS_URL, open_timeout=15, max_size=4 * 1024 ** 2) as ws:
 
     hello = json.loads(ws.recv(timeout=30))
 
